@@ -33,6 +33,14 @@ const Generator = struct {
     uses_verbatim: bool,
     uses_indentation_terminals: bool,
     end_symbol: usize,
+    /// Set while a reduce-only successor state's actions are emitted inline
+    /// into its predecessor's shift prong: reductions then assign the result
+    /// instead of returning it, and the predecessor's goto loop takes over.
+    inlining_successor: bool = false,
+    /// The state being rendered loops on reductions of this variable
+    /// (variable index) under `self_loop_label`; see `renderStateBody`.
+    self_loop_variable: ?usize = null,
+    self_loop_label: []const u8 = "",
 
     fn init(allocator: std.mem.Allocator, options: Options, grammar: *const common.PreparedGrammar, plan: *const LRPlan) Generator {
         return .{
@@ -326,8 +334,26 @@ const Generator = struct {
         }
 
         const decision = self.plan.state_decisions.items[state_index];
+        const automatic_recovery = self.options.with_error_recovery and !self.uses_explicit_recovery;
+        // A reduction of the state's own accessing variable that leaves one
+        // frame to pop lands back in this state: the predecessor's goto on
+        // that variable is this state. Loop instead of returning and
+        // re-entering.
+        const self_loop_variable: ?usize = if (self.accessingSymbol(state)) |symbol|
+            if (self.symbols.items[symbol].kind == .variable) self.variableIndex(symbol) else null
+        else
+            null;
+        const loop_label: ?[]const u8 = if (automatic_recovery)
+            "state_recovery"
+        else if (self_loop_variable != null)
+            "state_loop"
+        else
+            null;
+        self.self_loop_variable = self_loop_variable;
+        self.self_loop_label = loop_label orelse "";
+        defer self.self_loop_variable = null;
 
-        if (!self.options.with_error_recovery) {
+        if (loop_label == null) {
             try writer.writeAll("    var result: ReduceResult = undefined;\n");
             if (decision.action_tree.entries.len == 0) {
                 try self.emitStateSyntaxError(writer, decision.action_tree.diagnostic.?, "    ");
@@ -350,11 +376,7 @@ const Generator = struct {
             return;
         }
 
-        if (self.uses_explicit_recovery) {
-            try writer.writeAll("    while (true) {\n");
-        } else {
-            try writer.writeAll("    state_recovery: while (true) {\n");
-        }
+        try writer.print("    {s}: while (true) {{\n", .{loop_label.?});
         try writer.writeAll("        var result: ReduceResult = undefined;\n");
 
         if (decision.action_tree.entries.len == 0) {
@@ -368,6 +390,16 @@ const Generator = struct {
             \\        while (true) {
             \\            if (result.is_accept) return result;
             \\            if (result.pops_remaining > 0) {
+            \\
+        );
+        if (self_loop_variable) |variable_index| {
+            try writer.print("                if (result.pops_remaining == 1 and result.variable == {d}{s}) continue :{s};\n", .{
+                variable_index,
+                if (self.options.with_error_recovery) " and !result.is_recovery" else "",
+                loop_label.?,
+            });
+        }
+        try writer.writeAll(
             \\                result.pops_remaining -= 1;
             \\                return result;
             \\            }
@@ -375,6 +407,34 @@ const Generator = struct {
         );
         try self.emitStateGotos(writer, state, decision.goto_diagnostic, "            ", "                ");
         try writer.writeAll("        }\n    }\n");
+    }
+
+    /// The symbol every kernel item of `state` was entered on, or null for
+    /// the start state (or should the kernel items ever disagree).
+    fn accessingSymbol(self: *Generator, state: State) ?usize {
+        var symbol: ?usize = null;
+        for (state.items.items) |item| {
+            if (item.head == 0) continue;
+            const entered = self.rules.items[item.rule].rhs.items[item.head - 1];
+            if (symbol) |known| {
+                if (known != entered) return null;
+            } else symbol = entered;
+        }
+        return symbol;
+    }
+
+    /// Whether `state` only ever reduces a non-empty rule and so always
+    /// returns straight to its caller: such a state can be emitted inline in
+    /// the shift that enters it.
+    fn isInlinableSuccessor(self: *Generator, state_index: usize) bool {
+        const state = self.plan.states.items[state_index];
+        if (state.actions.items.len == 0) return false;
+        if (self.plan.state_decisions.items[state_index].action_tree.entries.len == 0) return false;
+        for (state.actions.items) |action| {
+            if (action.kind != .reduce) return false;
+            if (self.rules.items[action.rule].rhs.items.len == 0) return false;
+        }
+        return true;
     }
 
     fn emitActionSwitch(self: *Generator, writer: *std.Io.Writer, state: State, node: *const switch_planning.Node, prefix_length: usize, indent: []const u8) !void {
@@ -442,68 +502,89 @@ const Generator = struct {
                 , .{ indent, indent, indent, indent, indent, indent });
             },
             .shift => {
-                if (self.options.with_ast or self.options.with_procedures or self.uses_verbatim) {
-                    try writer.print("{s}const start_pos = context.currentTokenSourceOffset();\n", .{indent});
-                }
-                if (self.options.with_ast and self.options.ast_for_terminals) {
-                    try writer.print(
-                        \\{s}{s} node_address = try context.node_allocator.create(start_pos, data_structures.Node.invalid_variable);
-                        \\{s}context.node_allocator.at(node_address).text_length = {d};
-                        \\
-                    , .{ indent, if (self.options.with_procedures) "var" else "const", indent, length });
-                } else if (self.options.with_ast) {
-                    try writer.print("{s}const node_address = data_structures.Node.invalid_pointer;\n", .{indent});
-                } else if (self.options.with_procedures and self.options.ast_for_terminals) {
-                    try writer.print("{s}var terminal_node = data_structures.Node{{ .text_start = start_pos, .text_length = {d}, .payload = .{{}} }};\n", .{ indent, length });
-                }
-                try writer.print("{s}context.releaseToken({d});\n", .{ indent, length });
-                if (self.occurrenceIsVerbatim(action.occurrence)) {
-                    const verbatim_literal = if (action.occurrence) |o|
-                        self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_literal
-                    else
-                        null;
-                    const verbatim_consume = if (action.occurrence) |o|
-                        self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_consume
-                    else
-                        true;
-                    try self.emitVerbatimShiftCapture(writer, action.terminal, verbatim_literal, verbatim_consume, indent);
-                }
-                if (self.options.with_procedures and self.options.ast_for_terminals) {
-                    try self.emitTerminalProcedureBlock(writer, action.terminal, action.occurrence, if (self.options.with_ast) "node_address" else "terminal_node", indent);
-                    if (self.options.with_ast) try writer.print("{s}node_address = args.node_address orelse data_structures.Node.invalid_pointer;\n", .{indent});
-                }
-                if (self.options.with_ast) {
-                    try writer.print("{s}try stack.append(.{{ .start_pos = start_pos, .node = node_address }});\n", .{indent});
-                } else if (self.options.with_procedures) {
-                    try writer.print("{s}try stack.append(.{{ .start_pos = start_pos, .node = {s} }});\n", .{ indent, if (self.options.ast_for_terminals) "terminal_node" else "null" });
-                } else if (self.uses_verbatim) {
-                    try writer.print("{s}try stack.append(.{{ .start_pos = start_pos }});\n", .{indent});
-                }
-                try writer.print(
-                    \\{s}if (comptime builtin.mode == .debug) {{
-                    \\{s}    if (context.verbosityLevel() > 1) {{
-                    \\{s}        std.debug.print("Shift: matched '{{s}}', transitioning to state_{d}\n", .{{
-                , .{ indent, indent, indent, action.state });
-                try emitStringLiteral(writer, self.symbols.items[action.terminal].id);
-                try writer.print(
-                    \\}});
-                    \\{s}    }}
-                    \\{s}}}
-                    \\
-                , .{ indent, indent });
-                if (self.options.with_error_recovery and self.uses_explicit_recovery) {
-                    try writer.print("{s}const next_recovery_frame = LRRecoveryFrame{{ .parent = recovery_frame, .state = {d}, .incoming_symbol = {d} }};\n", .{ indent, action.state, action.terminal });
-                    try writer.print("{s}result = try state_{d}(context, stack, &next_recovery_frame);\n", .{ indent, action.state });
-                } else if (self.uses_explicit_recovery) {
-                    try writer.print("{s}result = try state_{d}(context, stack, null);\n", .{ indent, action.state });
-                } else {
-                    try writer.print("{s}result = try state_{d}(context, stack);\n", .{ indent, action.state });
-                }
-                if (self.options.with_error_recovery and !self.uses_explicit_recovery) {
-                    try writer.print("{s}if (result.is_recovery) continue :state_recovery;\n", .{indent});
+                // In fail-fast mode a reduce-only successor runs inline after
+                // the shift; the shift's locals go in their own block so the
+                // successor's reductions can declare theirs.
+                const inline_successor = !self.options.with_error_recovery and !self.inlining_successor and self.isInlinableSuccessor(action.state);
+                const shift_indent = if (inline_successor) try indented(self.allocator, indent, 4) else indent;
+                if (inline_successor) try writer.print("{s}{{\n", .{indent});
+                try self.emitShift(writer, action, length, shift_indent, inline_successor);
+                if (inline_successor) {
+                    try writer.print("{s}}}\n", .{indent});
+                    const successor = self.plan.states.items[action.state];
+                    self.inlining_successor = true;
+                    defer self.inlining_successor = false;
+                    try writer.print("{s}// Inlined LR parser state {d}\n", .{ indent, action.state });
+                    try self.emitActionSwitch(writer, successor, self.plan.state_decisions.items[action.state].action_tree, 0, indent);
+                    try writer.writeByte('\n');
                 }
             },
             .reduce => try self.emitReduceAction(writer, action.rule, action.occurrence, indent),
+        }
+    }
+
+    fn emitShift(self: *Generator, writer: *std.Io.Writer, action: Action, length: usize, indent: []const u8, inline_successor: bool) !void {
+        if (self.options.with_ast or self.options.with_procedures or self.uses_verbatim) {
+            try writer.print("{s}const start_pos = context.currentTokenSourceOffset();\n", .{indent});
+        }
+        if (self.options.with_ast and self.options.ast_for_terminals) {
+            try writer.print(
+                \\{s}{s} node_address = try context.node_allocator.create(start_pos, data_structures.Node.invalid_variable);
+                \\{s}context.node_allocator.at(node_address).text_length = {d};
+                \\
+            , .{ indent, if (self.options.with_procedures) "var" else "const", indent, length });
+        } else if (self.options.with_ast) {
+            try writer.print("{s}const node_address = data_structures.Node.invalid_pointer;\n", .{indent});
+        } else if (self.options.with_procedures and self.options.ast_for_terminals) {
+            try writer.print("{s}var terminal_node = data_structures.Node{{ .text_start = start_pos, .text_length = {d}, .payload = .{{}} }};\n", .{ indent, length });
+        }
+        try writer.print("{s}context.releaseToken({d});\n", .{ indent, length });
+        if (self.occurrenceIsVerbatim(action.occurrence)) {
+            const verbatim_literal = if (action.occurrence) |o|
+                self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_literal
+            else
+                null;
+            const verbatim_consume = if (action.occurrence) |o|
+                self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_consume
+            else
+                true;
+            try self.emitVerbatimShiftCapture(writer, action.terminal, verbatim_literal, verbatim_consume, indent);
+        }
+        if (self.options.with_procedures and self.options.ast_for_terminals) {
+            try self.emitTerminalProcedureBlock(writer, action.terminal, action.occurrence, if (self.options.with_ast) "node_address" else "terminal_node", indent);
+            if (self.options.with_ast) try writer.print("{s}node_address = args.node_address orelse data_structures.Node.invalid_pointer;\n", .{indent});
+        }
+        if (self.options.with_ast) {
+            try writer.print("{s}try stack.append(.{{ .start_pos = start_pos, .node = node_address }});\n", .{indent});
+        } else if (self.options.with_procedures) {
+            try writer.print("{s}try stack.append(.{{ .start_pos = start_pos, .node = {s} }});\n", .{ indent, if (self.options.ast_for_terminals) "terminal_node" else "null" });
+        } else if (self.uses_verbatim) {
+            try writer.print("{s}try stack.append(.{{ .start_pos = start_pos }});\n", .{indent});
+        }
+        try writer.print(
+            \\{s}if (comptime builtin.mode == .debug) {{
+            \\{s}    if (context.verbosityLevel() > 1) {{
+            \\{s}        std.debug.print("Shift: matched '{{s}}', transitioning to state_{d}\n", .{{
+        , .{ indent, indent, indent, action.state });
+        try emitStringLiteral(writer, self.symbols.items[action.terminal].id);
+        try writer.print(
+            \\}});
+            \\{s}    }}
+            \\{s}}}
+            \\
+        , .{ indent, indent });
+        if (self.options.with_error_recovery and self.uses_explicit_recovery) {
+            try writer.print("{s}const next_recovery_frame = LRRecoveryFrame{{ .parent = recovery_frame, .state = {d}, .incoming_symbol = {d} }};\n", .{ indent, action.state, action.terminal });
+            try writer.print("{s}result = try state_{d}(context, stack, &next_recovery_frame);\n", .{ indent, action.state });
+        } else if (inline_successor) {
+            return;
+        } else if (self.uses_explicit_recovery) {
+            try writer.print("{s}result = try state_{d}(context, stack, null);\n", .{ indent, action.state });
+        } else {
+            try writer.print("{s}result = try state_{d}(context, stack);\n", .{ indent, action.state });
+        }
+        if (self.options.with_error_recovery and !self.uses_explicit_recovery) {
+            try writer.print("{s}if (result.is_recovery) continue :state_recovery;\n", .{indent});
         }
     }
 
@@ -614,9 +695,19 @@ const Generator = struct {
         }
 
         try emitter_common.emitDebugReduction(writer, self.symbols.items, rule, indent);
+        if (self.inlining_successor and rhs_len > 1) {
+            // Inlined in the predecessor, whose goto loop would pop one more
+            // frame: settle that here, at generation time.
+            if (rhs_len == 2 and self.self_loop_variable == variable_index) {
+                try writer.print("{s}continue :{s};\n", .{ indent, self.self_loop_label });
+            } else {
+                try writer.print("{s}return ReduceResult{{ .variable = {d}, .pops_remaining = {d}, .is_accept = false }};\n", .{ indent, variable_index, rhs_len - 2 });
+            }
+            return;
+        }
         try writer.print("{s}{s} ReduceResult{{ .variable = {d}, .pops_remaining = {d}, .is_accept = false }};\n", .{
             indent,
-            if (rhs_len > 0) "return" else "result =",
+            if (rhs_len > 0 and !self.inlining_successor) "return" else "result =",
             variable_index,
             if (rhs_len > 0) rhs_len - 1 else 0,
         });
