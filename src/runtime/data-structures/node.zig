@@ -278,7 +278,12 @@ fn ASTAllocatorWithPointer(comptime PayloadType: type, comptime PointerType: typ
         /// two parents. Every other parent write (re-parenting, detaching)
         /// goes through `setParent` or `setChainParent`.
         pub inline fn attachParent(self: *Self, address: NodeType.Pointer, parent: NodeType.Pointer) void {
-            const node = self.at(address);
+            attachResolvedParent(self.at(address), parent);
+        }
+
+        /// `attachParent` for a node the caller has already resolved, so a
+        /// hot path that holds the pointer does not resolve the address again.
+        pub inline fn attachResolvedParent(node: *NodeType, parent: NodeType.Pointer) void {
             if (comptime std.debug.runtime_safety) std.debug.assert(node.parent == invalid_pointer);
             node.parent = parent;
         }
@@ -295,7 +300,14 @@ fn ASTAllocatorWithPointer(comptime PayloadType: type, comptime PointerType: typ
         }
 
         pub inline fn create(self: *Self, start: usize, variable: u16) error{ ASTCapacityExceeded, OutOfMemory }!NodeType.Pointer {
-            if (@as(usize, self.counter) >= self.totalNodeCapacity()) {
+            // Inside the reservation, which covers nearly every create, one
+            // compare settles capacity; the total, which also counts overflow
+            // segments, is computed only past it.
+            const within_reservation = if (comptime supports_reserved_arena)
+                @as(usize, self.counter) < self.memory.len
+            else
+                false;
+            if (!within_reservation and @as(usize, self.counter) >= self.totalNodeCapacity()) {
                 @branchHint(.unlikely);
                 try self.grow();
             }
@@ -699,8 +711,13 @@ fn NodeWithPointer(comptime PayloadType: type, comptime PointerType: type, compt
             first_node: Pointer,
             node_allocator: NodeAllocator,
         ) void {
-            const span = attachChain(node_allocator, self_address, first_node);
             const first = node_allocator.at(first_node);
+            // Generated parsers nearly always append one node: resolve it once
+            // and skip the chain walk.
+            const span: ChainSpan = if (first.next == invalid_pointer) blk: {
+                ASTAllocatorWithPointer(PayloadType, PointerType).attachResolvedParent(first, self_address);
+                break :blk .{ .last = first_node, .count = 1 };
+            } else attachChain(node_allocator, self_address, first_node);
             if (self.last_child != invalid_pointer) {
                 first.prior = self.last_child;
                 node_allocator.at(self.last_child).next = first_node;
