@@ -150,11 +150,25 @@ const Generator = struct {
             \\            @branchHint(.unlikely);
             \\            try self.storage.ensureUnusedCapacity(self.allocator, 1);
             \\        }
-            \\        self.storage.appendAssumeCapacity(value);
+            \\        const len = self.storage.items.len;
+            \\        self.storage.items.ptr[len] = value;
+            \\        self.storage.items.len = len + 1;
             \\    }
             \\
+            \\    // Reductions never pop past the entries their own rule pushed, so
+            \\    // neither pop nor trim checks for an empty stack.
             \\    inline fn pop(self: *SemanticStack) ?SemanticValue {
-            \\        return self.storage.pop();
+            \\        const len = self.storage.items.len - 1;
+            \\        self.storage.items.len = len;
+            \\        return self.storage.items.ptr[len];
+            \\    }
+            \\
+            \\    /// Drops `count` entries and returns the new top entry, which a
+            \\    /// reduction that builds no node overwrites in place.
+            \\    inline fn trim(self: *SemanticStack, count: usize) *SemanticValue {
+            \\        const len = self.storage.items.len - count;
+            \\        self.storage.items.len = len;
+            \\        return &self.storage.items.ptr[len - 1];
             \\    }
             \\
             \\    fn deinit(self: *SemanticStack) void {
@@ -603,7 +617,18 @@ const Generator = struct {
         const flattened = self.symbols.items[rule.header].annotations.flatten or
             if (occurrence) |value| self.rules.items[value.rule].rhs_annotations.items[value.position].flatten else false;
         const keeps_children = self.symbols.items[rule.header].ast_enabled;
-        if (self.options.with_ast or self.options.with_procedures or self.uses_verbatim) {
+        const builds_node = (self.options.with_ast or self.options.with_procedures) and keeps_children;
+        if ((self.options.with_ast or self.options.with_procedures or self.uses_verbatim) and !builds_node and rhs_len > 0) {
+            // No node to build: keep the first child's entry for its start
+            // position and drop the rest, instead of popping them all and
+            // pushing a fresh entry.
+            try writer.print("{s}const top_entry = stack.trim({d});\n", .{ indent, rhs_len - 1 });
+            try writer.print("{s}const start_pos = top_entry.start_pos;\n", .{indent});
+            if (self.occurrenceIsVerbatim(occurrence)) {
+                try self.emitVerbatimReduceCapture(writer, occurrence, if (occurrence) |o| self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_literal else null, if (occurrence) |o| self.rules.items[o.rule].rhs_annotations.items[o.position].verbatim_consume else true, indent);
+            }
+            try writer.print("{s}top_entry.* = .{{ .start_pos = start_pos }};\n", .{indent});
+        } else if (self.options.with_ast or self.options.with_procedures or self.uses_verbatim) {
             var i = rhs_len;
             while (i > 0) {
                 i -= 1;
