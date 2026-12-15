@@ -343,8 +343,10 @@ jobs:
         env:
           GALLEY_CHECKOUT: ${{ github.workspace }}
         run: |
-          npm install
+          # The workspace install comes first: installing the example runs
+          # each linked adapter's prepare, which needs the workspace's tsc.
           npm --prefix ../../bindings/js install
+          npm install
           npx galley-js-node kv
 
       - name: Test bindings (typescript)
@@ -391,6 +393,9 @@ jobs:
         if: ${{ matrix.language == 'bun' }}
         run: |
           npm --prefix bindings/js install --no-audit --no-fund
+          # After bun's install the workspace root has no tsc of its own,
+          # so the deno adapter, outside the workspace, needs its own.
+          npm --prefix bindings/js/deno install --no-audit --no-fund
           npm run build --prefix bindings/js
 
       - name: Test bindings (bun)
@@ -399,6 +404,8 @@ jobs:
           GALLEY_CHECKOUT: ${{ github.workspace }}
         run: |
           (cd bindings/js && rm -f package-lock.json bun.lock && bun install)
+          # Universal links deno; after bun's install deno needs its own tsc.
+          npm --prefix bindings/js/deno install --no-audit --no-fund
           npm --prefix bindings/js/universal install --no-audit --no-fund
           bun bindings/js/bun/tests/test_bindings.mjs
 
@@ -408,8 +415,9 @@ jobs:
         env:
           GALLEY_CHECKOUT: ${{ github.workspace }}
         run: |
-          npm install
+          # Workspace first, as in the typescript example.
           npm --prefix ../../bindings/js install
+          npm install
           npx galley-js-wasm kv
 
       - name: Test bindings (wasm)
@@ -706,9 +714,9 @@ jobs:
           # plus the explicit wasm leg. The per-adapter examples keep their
           # own suites; their demo rows collapsed here.
           cd examples/js
-          npm install >/dev/null 2>&1
           npm --prefix ../../bindings/js install >/dev/null 2>&1
           npm --prefix ../../bindings/js/universal install >/dev/null 2>&1
+          npm install >/dev/null 2>&1
           GALLEY_CHECKOUT="$PWD/../.." npx galley build kv >/dev/null
           npx tsx demo.ts >/tmp/out-js-universal.txt 2>/tmp/err-js-universal.txt
           bun demo.ts >/tmp/out-js-universal-bun.txt 2>/tmp/err-js-universal-bun.txt
@@ -935,9 +943,9 @@ jobs:
           pip install -e .
           python -m galley "../../languages/${{ matrix.grammar }}" --parser-type ll
           cd ../js
-          npm install
           npm --prefix ../../bindings/js install
           npm --prefix ../../bindings/js/universal install
+          npm install
           # The binding builds compile languages/<grammar> directly, and
           # the generated entry lives outside any node_modules scope:
           # link the example's installs so its bare imports (@sanbus/galley)
@@ -949,9 +957,11 @@ jobs:
           bun install
           (cd ../../bindings/js && rm -f package-lock.json bun.lock && bun install)
           bunx galley-js-bun "../../languages/${{ matrix.grammar }}" --parser-type ll
-          npm install
           npm --prefix ../../bindings/js install
+          # Universal links deno; after bun's install deno needs its own tsc.
+          npm --prefix ../../bindings/js/deno install
           npm --prefix ../../bindings/js/universal install
+          npm install
           npx galley-js-wasm "../../languages/${{ matrix.grammar }}" --parser-type ll
 
       - name: Build zig benchmarks
@@ -1244,7 +1254,7 @@ jobs:
           expect_arch /tmp/galley-cli/cli-linux-x64/bin/galley "x86-64"
           expect_arch /tmp/galley-cli/cli-linux-arm64/bin/galley "aarch64"
           expect_arch /tmp/galley-cli/cli-win32-x64/bin/galley.exe "PE32|x86-64"
-          expect_arch /tmp/galley-cli/cli-win32-arm64/bin/galley.exe "Aarch64|aarch64"
+          expect_arch /tmp/galley-cli/cli-win32-arm64/bin/galley.exe "Aarch64|aarch64|ARM64"
           # Minimal healthcheck, not the suite: the binary matching this
           # runner must start and answer. Foreign targets cannot execute
           # here; their turn comes from matching runners.
